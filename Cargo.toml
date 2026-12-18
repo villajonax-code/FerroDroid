@@ -1,0 +1,23 @@
+[package]
+name = "ferrodroid"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "A tiny, agent-friendly Android app emulator written in Rust (AArch64 interpreter + high-level Android NDK emulation)"
+readme = "README.md"
+keywords = ["android", "emulator", "aarch64", "arm64", "testing"]
+categories = ["emulators", "development-tools::testing"]
+
+[dependencies]
+miniz_oxide = "0.8"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1
