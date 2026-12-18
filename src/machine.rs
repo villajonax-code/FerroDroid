@@ -24,6 +24,8 @@ pub const RETURN_SVC: u16 = 0xFFFF;
 
 pub const ENOENT: i64 = 2;
 pub const EFAULT: i64 = 14;
+pub const EACCES: i64 = 13;
+pub const EEXIST: i64 = 17;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
@@ -776,6 +778,16 @@ impl Machine {
         r
     }
 
+    /// Host path for a guest path inside the app's writable storage (the rootfs).
+    pub fn rootfs_path(&self, path: &str) -> Option<std::path::PathBuf> {
+        let root = self.rootfs.as_ref()?;
+        let rel = path.trim_start_matches('/');
+        if rel.split('/').any(|c| c == "..") {
+            return None;
+        }
+        Some(root.join(rel))
+    }
+
     fn open_path_inner(&mut self, path: &str) -> Result<Fd, i64> {
         if path == "/dev/null" {
             return Ok(Fd::Null);
@@ -840,21 +852,34 @@ impl Machine {
             }
             56 => {
                 let path = self.mem.cstr_lossy(a[1]);
-                if a[2] & 0o3 != 0 {
-                    // write access: allow only inside rootfs scratch dir
-                    if let Some(root) = &self.rootfs {
-                        let rel = path.trim_start_matches('/');
-                        if !rel.contains("..") {
-                            let hp = root.join(rel);
-                            if let Some(d) = hp.parent() {
-                                let _ = std::fs::create_dir_all(d);
-                            }
-                            if let Ok(f) = std::fs::OpenOptions::new().write(true).create(true).truncate(a[2] & 0o1000 != 0).open(&hp) {
-                                return self.add_fd(Fd::Writable { file: f }) as u64;
-                            }
+                let flags = a[2];
+                if flags & 0o3 != 0 || flags & 0o100 != 0 {
+                    // write access: only inside the app's writable storage
+                    let Some(hp) = self.rootfs_path(&path) else { return errno(ENOENT) };
+                    if flags & 0o100 != 0 {
+                        if let Some(d) = hp.parent() {
+                            let _ = std::fs::create_dir_all(d);
                         }
                     }
-                    return errno(ENOENT);
+                    let mut o = std::fs::OpenOptions::new();
+                    o.read(flags & 0o3 != 1).write(flags & 0o3 != 0 || flags & 0o100 != 0);
+                    if flags & 0o100 != 0 {
+                        if flags & 0o200 != 0 { o.create_new(true); } else { o.create(true); }
+                    }
+                    if flags & 0o1000 != 0 { o.truncate(true); }
+                    if flags & 0o2000 != 0 { o.append(true); }
+                    return match o.open(&hp) {
+                        Ok(f) => self.add_fd(Fd::Writable { file: f }) as u64,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => errno(EEXIST),
+                        Err(_) => errno(ENOENT),
+                    };
+                }
+                if flags & 0o200000 != 0 {
+                    // O_DIRECTORY: only for existence checks; listing goes through the Java layer
+                    return match self.rootfs_path(&path) {
+                        Some(hp) if hp.is_dir() => self.add_fd(Fd::Null) as u64,
+                        _ => errno(ENOENT),
+                    };
                 }
                 match self.open_path(&path) {
                     Ok(fd) => self.add_fd(fd) as u64,
@@ -886,6 +911,19 @@ impl Machine {
                         *pos = np as usize;
                         np as u64
                     }
+                    Some(Fd::Writable { file }) => {
+                        use std::io::{Seek, SeekFrom};
+                        let w = match a[2] {
+                            0 => SeekFrom::Start(a[1]),
+                            1 => SeekFrom::Current(a[1] as i64),
+                            2 => SeekFrom::End(a[1] as i64),
+                            _ => return errno(EINVAL),
+                        };
+                        match file.seek(w) {
+                            Ok(p) => p,
+                            Err(_) => errno(EINVAL),
+                        }
+                    }
                     Some(_) => errno(ESPIPE),
                     None => errno(EBADF),
                 }
@@ -910,6 +948,7 @@ impl Machine {
                 let (size, mode) = if nr == 80 {
                     match self.fds.get(a[0] as usize).and_then(|f| f.as_ref()) {
                         Some(Fd::File { data, .. }) => (data.len() as u64, 0o100644),
+                        Some(Fd::Writable { file }) => (file.metadata().map(|m| m.len()).unwrap_or(0), 0o100644),
                         Some(_) => (0, 0o020666),
                         None => return errno(EBADF),
                     }
@@ -921,6 +960,8 @@ impl Machine {
                             Some(_) => (0, 0o020666),
                             None => return errno(EBADF),
                         }
+                    } else if let Some(md) = self.rootfs_path(&path).and_then(|hp| std::fs::metadata(hp).ok()) {
+                        if md.is_dir() { (4096, 0o040755) } else { (md.len(), 0o100644) }
                     } else {
                         match self.open_path(&path) {
                             Ok(Fd::File { data, .. }) => (data.len() as u64, 0o100644),
@@ -941,7 +982,7 @@ impl Machine {
             291 => errno(ENOSYS), // statx: libc falls back to fstatat
             48 => {
                 let path = self.mem.cstr_lossy(a[1]);
-                if self.open_path(&path).is_ok() {
+                if self.rootfs_path(&path).map(|hp| hp.exists()).unwrap_or(false) || self.open_path(&path).is_ok() {
                     0
                 } else {
                     errno(ENOENT)
@@ -951,6 +992,42 @@ impl Machine {
                 let _ = self.mem.write_bytes(a[0], b"/\0");
                 a[0]
             }
+            34 => {
+                // mkdirat
+                let path = self.mem.cstr_lossy(a[1]);
+                match self.rootfs_path(&path) {
+                    Some(hp) if hp.exists() => errno(EEXIST),
+                    Some(hp) => match std::fs::create_dir(&hp) {
+                        Ok(_) => 0,
+                        Err(_) => errno(ENOENT),
+                    },
+                    None => errno(EACCES),
+                }
+            }
+            35 => {
+                // unlinkat (AT_REMOVEDIR = 0x200)
+                let path = self.mem.cstr_lossy(a[1]);
+                match self.rootfs_path(&path) {
+                    Some(hp) => {
+                        let r = if a[2] & 0x200 != 0 { std::fs::remove_dir(&hp) } else { std::fs::remove_file(&hp) };
+                        if r.is_ok() { 0 } else { errno(ENOENT) }
+                    }
+                    None => errno(EACCES),
+                }
+            }
+            38 | 276 => {
+                // renameat / renameat2
+                let (from, to) = (self.mem.cstr_lossy(a[1]), self.mem.cstr_lossy(a[3]));
+                match (self.rootfs_path(&from), self.rootfs_path(&to)) {
+                    (Some(f), Some(t)) => if std::fs::rename(f, t).is_ok() { 0 } else { errno(ENOENT) },
+                    _ => errno(EACCES),
+                }
+            }
+            46 => match self.fds.get(a[0] as usize).and_then(|f| f.as_ref()) {
+                Some(Fd::Writable { file }) => if file.set_len(a[1]).is_ok() { 0 } else { errno(EINVAL) },
+                _ => errno(EINVAL),
+            },
+            82 | 83 => 0, // fsync / fdatasync
             78 => errno(EINVAL), // readlinkat
             29 => errno(ENOTTY), // ioctl
             25 => 0,             // fcntl
@@ -1136,6 +1213,18 @@ impl Machine {
                 } else {
                     n as u64
                 }
+            }
+            Some(Fd::Writable { file }) => {
+                use std::io::Read;
+                let mut v = vec![0u8; len.min(1 << 24) as usize];
+                let n = match file.read(&mut v) {
+                    Ok(n) => n,
+                    Err(_) => return errno(EBADF),
+                };
+                if self.mem.write_bytes(buf, &v[..n]).is_err() {
+                    return errno(14);
+                }
+                n as u64
             }
             Some(Fd::Stdin) | Some(Fd::Null) => 0,
             Some(_) => errno(EBADF),
