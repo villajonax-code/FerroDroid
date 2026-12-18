@@ -52,6 +52,8 @@ cargo build --release
 ```
 
 Agents can also drive it over JSON-RPC on stdin/stdout with `ferrodroid serve`.
+See [AGENTS.md](AGENTS.md) for the full guide for AI agents: report fields,
+the JSON-RPC methods, Godot, input scripts and debugging.
 
 Touch input: `--tap 2.5:540,1200` or an input script with `--input FILE`
 (lines like `1.0 tap 540 1200`, `2.0 key 4`).
@@ -130,5 +132,7 @@ Los números de rendimiento son estimaciones: la cantidad de núcleos y sus
 frecuencias salen de las fichas técnicas públicas, pero la velocidad por núcleo
 y el calentamiento son estimaciones de FerroDroid sin calibrar con celulares
 reales. Sirven para comparar celulares entre sí y detectar empeoramientos.
+
+La guía para agentes de IA está en [AGENTS.md](AGENTS.md).
 
 Licencia: MIT o Apache-2.0, a elección.
