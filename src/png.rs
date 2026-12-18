@@ -10,12 +10,17 @@ fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
 }
 
 pub fn encode_rgba(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
+    encode_rgba_level(w, h, px, 6)
+}
+
+/// `level` 1 (fast, for live views) to 9 (smallest).
+pub fn encode_rgba_level(w: u32, h: u32, px: &[u8], level: u8) -> Vec<u8> {
     let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
         raw.extend_from_slice(&px[y * w as usize * 4..(y + 1) * w as usize * 4]);
     }
-    let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+    let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, level);
     let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut ihdr = Vec::new();
     ihdr.extend_from_slice(&w.to_be_bytes());

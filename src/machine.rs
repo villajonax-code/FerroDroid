@@ -23,6 +23,7 @@ pub const STACK_SIZE: u64 = 8 << 20;
 pub const RETURN_SVC: u16 = 0xFFFF;
 
 pub const ENOENT: i64 = 2;
+pub const EFAULT: i64 = 14;
 pub const EBADF: i64 = 9;
 pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
@@ -115,6 +116,12 @@ pub struct Machine {
     pub total_insns: u64,
     pub stop_request: bool,
     pub trace_syscalls: bool,
+    /// Thread that ran the last slice; switching threads clears the exclusive
+    /// monitor, as the Linux kernel does on a context switch, so an LDXR/STXR
+    /// pair that another thread interrupted fails and retries.
+    last_ran: usize,
+    pub trace_files: bool,
+    pub trace_futex: Option<(u64, u64)>,
     pub mapped_bytes: u64,
     pub peak_mapped: u64,
     pub ext: Option<Box<dyn std::any::Any>>,
@@ -163,6 +170,12 @@ impl Machine {
             total_insns: 0,
             stop_request: false,
             trace_syscalls: std::env::var("FERRODROID_TRACE").is_ok(),
+            last_ran: usize::MAX,
+            trace_files: std::env::var("FERRODROID_TRACE_FILES").is_ok(),
+            trace_futex: std::env::var("FERRODROID_TRACE_FUTEX").ok().and_then(|v| {
+                let (a, b) = v.split_once('-')?;
+                Some((u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()?, u64::from_str_radix(b.trim_start_matches("0x"), 16).ok()?))
+            }),
             mapped_bytes: 0,
             peak_mapped: 0,
             ext: None,
@@ -416,6 +429,13 @@ impl Machine {
         woken
     }
 
+    fn switch_to(&mut self, k: usize) {
+        if self.last_ran != k {
+            self.threads[k].cpu.excl = None;
+            self.last_ran = k;
+        }
+    }
+
     pub fn exit_thread(&mut self, idx: usize, code: u64) {
         let ct = self.threads[idx].clear_tid;
         self.threads[idx].state = ThreadState::Exited;
@@ -464,6 +484,7 @@ impl Machine {
                 }
             };
             self.cur = k;
+            self.switch_to(k);
             let slice = self.slice.min(limit - self.total_insns).max(1);
             let (exit, n) = {
                 let t = &mut self.threads[k];
@@ -517,6 +538,7 @@ impl Machine {
         }
         self.call_depth += 1;
         let result = loop {
+            self.switch_to(k);
             let (exit, n) = {
                 let t = &mut self.threads[k];
                 t.cpu.run(&mut self.mem, 1 << 20)
@@ -537,6 +559,7 @@ impl Machine {
                             match self.schedule() {
                                 Some(j) if j != k => {
                                     self.cur = j;
+                                    self.switch_to(j);
                                     let (e, n) = self.threads[j].cpu.run(&mut self.mem, self.slice);
                                     self.total_insns += n;
                                     self.account(j);
@@ -746,6 +769,14 @@ impl Machine {
     }
 
     pub fn open_path(&mut self, path: &str) -> Result<Fd, i64> {
+        let r = self.open_path_inner(path);
+        if self.trace_files {
+            eprintln!("[open] {} -> {}", path, match &r { Ok(Fd::File { data, .. }) => format!("{} bytes", data.len()), Ok(_) => "ok".into(), Err(e) => format!("err {e}") });
+        }
+        r
+    }
+
+    fn open_path_inner(&mut self, path: &str) -> Result<Fd, i64> {
         if path == "/dev/null" {
             return Ok(Fd::Null);
         }
@@ -775,7 +806,7 @@ impl Machine {
         let a = [self.arg(0), self.arg(1), self.arg(2), self.arg(3), self.arg(4), self.arg(5)];
         let r = self.do_syscall(nr, a);
         if self.trace_syscalls {
-            eprintln!("[syscall] tid={} nr={} args={:x?} -> {:#x}", self.threads[self.cur].tid, nr, &a[..4], r);
+            eprintln!("[syscall] t={:.4} tid={} nr={} args={:x?} -> {:#x}", self.now_ns() / 1e9, self.threads[self.cur].tid, nr, &a[..4], r);
         }
         // a blocking call may have set state; return value already set in that case
         if matches!(self.threads[self.cur].state, ThreadState::Poll { .. }) {
@@ -1261,6 +1292,22 @@ impl Machine {
 
     fn sys_futex(&mut self, a: [u64; 6]) -> u64 {
         let (addr, op, val, timeout) = (a[0], a[1] & 0x7f, a[2], a[3]);
+        if let Some((lo, hi)) = self.trace_futex {
+            if (addr >= lo && addr < hi) || (op >= 3 && op <= 5 && a[4] >= lo && a[4] < hi) {
+                eprintln!(
+                    "[futex] t={:.4} tid={} op={} addr={:#x} val={} cur={} a3={:#x} addr2={:#x} val3={:#x}",
+                    self.now_ns() / 1e9,
+                    self.threads[self.cur].tid,
+                    op,
+                    addr,
+                    val as i64,
+                    self.mem.r32(addr).unwrap_or(0) as i32,
+                    a[3],
+                    a[4],
+                    a[5]
+                );
+            }
+        }
         match op {
             0 | 9 => {
                 let cur = self.mem.r32(addr).unwrap_or(0);
@@ -1281,6 +1328,10 @@ impl Machine {
             }
             1 | 10 => self.futex_wake(addr, val),
             3 | 4 => {
+                // FUTEX_CMP_REQUEUE only acts while *addr still holds val3
+                if op == 4 && self.mem.r32(addr).unwrap_or(0) as u64 != a[5] & 0xffff_ffff {
+                    return errno(EAGAIN);
+                }
                 let n = self.futex_wake(addr, val);
                 let addr2 = a[4];
                 let mut moved = 0;
@@ -1298,8 +1349,39 @@ impl Machine {
                 n + moved
             }
             5 => {
+                // FUTEX_WAKE_OP: update *addr2, wake on addr, and on addr2 if the old value passes the test
+                let (addr2, v3) = (a[4], a[5] as u32);
+                let (fop, cmp) = ((v3 >> 28) & 0xf, (v3 >> 24) & 0xf);
+                let mut oparg = (v3 >> 12) & 0xfff;
+                let cmparg = v3 & 0xfff;
+                if fop & 8 != 0 {
+                    oparg = 1u32.wrapping_shl(oparg);
+                }
+                let old = match self.mem.r32(addr2) {
+                    Ok(v) => v,
+                    Err(_) => return errno(EFAULT),
+                };
+                let new = match fop & 7 {
+                    0 => oparg,
+                    1 => old.wrapping_add(oparg),
+                    2 => old | oparg,
+                    3 => old & !oparg,
+                    4 => old ^ oparg,
+                    _ => return errno(ENOSYS),
+                };
+                let _ = self.mem.w32(addr2, new);
                 let n = self.futex_wake(addr, val);
-                n + self.futex_wake(a[4], a[3])
+                let (o, c) = (old as i32, cmparg as i32);
+                let hit = match cmp {
+                    0 => o == c,
+                    1 => o != c,
+                    2 => o < c,
+                    3 => o <= c,
+                    4 => o > c,
+                    5 => o >= c,
+                    _ => false,
+                };
+                n + if hit { self.futex_wake(addr2, a[3]) } else { 0 }
             }
             _ => errno(ENOSYS),
         }

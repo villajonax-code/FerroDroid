@@ -84,17 +84,16 @@ impl Server {
             }
             "inspect" => {
                 let path = p["path"].as_str().ok_or("missing 'path'")?;
-                let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                let data = crate::blob::Blob::open(path).map_err(|e| format!("{path}: {e}"))?;
                 Ok(crate::inspect(path, data))
             }
             "run" => {
                 let path = p["path"].as_str().ok_or("missing 'path'")?.to_string();
-                let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                let data = crate::blob::Blob::open(&path).map_err(|e| format!("{path}: {e}"))?;
                 let base = opts_from(p);
                 let profiles: Vec<String> = p["profiles"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                 let shot = p["screenshot"].as_str().map(String::from);
                 if profiles.len() > 1 {
-                    let data = std::sync::Arc::new(data);
                     let hs: Vec<_> = profiles
                         .iter()
                         .map(|pr| {
@@ -105,7 +104,7 @@ impl Server {
                                 Some((a, b)) => format!("{a}-{pr}.{b}"),
                                 None => format!("{s}-{pr}"),
                             });
-                            std::thread::Builder::new().stack_size(64 << 20).spawn(move || crate::run_one(&path, (*d).clone(), o, shot)).unwrap()
+                            std::thread::Builder::new().stack_size(64 << 20).spawn(move || crate::run_one(&path, d, o, shot)).unwrap()
                         })
                         .collect();
                     Ok(json!({"runs": hs.into_iter().map(|h| h.join().unwrap_or(json!({"ok": false, "error": "run panicked"}))).collect::<Vec<_>>()}))
@@ -115,7 +114,7 @@ impl Server {
             }
             "open" => {
                 let path = p["path"].as_str().ok_or("missing 'path'")?;
-                let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                let data = crate::blob::Blob::open(path).map_err(|e| format!("{path}: {e}"))?;
                 let mut o = opts_from(p);
                 o.max_device_s = 0.0;
                 o.max_host_s = f64::INFINITY;

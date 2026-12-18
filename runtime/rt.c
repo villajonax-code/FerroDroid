@@ -33,6 +33,7 @@ void *memset(void *, int, size_t);
 int memcmp(const void *, const void *, size_t);
 size_t strlen(const char *);
 char *strdup(const char *);
+char *strchr(const char *, int);
 char *strncpy(char *, const char *, size_t);
 int strcmp(const char *, const char *);
 int strncmp(const char *, const char *, size_t);
@@ -283,17 +284,19 @@ int bionic___libc_current_sigrtmin(void) { return 34; }
 int bionic___libc_current_sigrtmax(void) { return 64; }
 
 /* bionic's sysconf numbering differs from musl's */
+long sysconf(int); /* musl's */
 long bionic_sysconf(int name)
 {
-    long ncpu = 8;
     switch (name) {
     case 0x00: return 131072;      /* ARG_MAX */
     case 0x06: return 100;         /* CLK_TCK */
     case 0x0b: return 32768;       /* OPEN_MAX */
     case 0x27: case 0x28: return 4096; /* PAGESIZE / PAGE_SIZE */
-    case 0x60: case 0x61: return ncpu; /* NPROCESSORS_CONF / ONLN */
-    case 0x62: return 1048576;     /* PHYS_PAGES (4 GiB) */
-    case 0x63: return 524288;      /* AVPHYS_PAGES */
+    /* cores and RAM come from the device profile (sched_getaffinity, sysinfo) */
+    case 0x60: return sysconf(83); /* NPROCESSORS_CONF */
+    case 0x61: return sysconf(84); /* NPROCESSORS_ONLN */
+    case 0x62: return sysconf(85); /* PHYS_PAGES */
+    case 0x63: return sysconf(86); /* AVPHYS_PAGES */
     default: return -1;
     }
 }
@@ -398,8 +401,6 @@ static jobject new_obj(int kind, const char *name)
     return o;
 }
 static long j_zero(void) { return 0; }
-static float j_zerof(void) { return 0; }
-static double j_zerod(void) { return 0; }
 static long j_version(void *e) { (void)e; return 0x00010006; }
 static jobject j_findclass(void *e, const char *n) { (void)e; return new_obj(1, n); }
 static jobject j_same(void *e, jobject o) { (void)e; return o; }
@@ -415,35 +416,101 @@ static void *j_getmethodid(void *e, jobject c, const char *n, const char *s)
     return m;
 }
 static jobject j_newobject(void *e, jobject c, void *m, ...) { (void)e; (void)m; return new_obj(4, c ? c->name : "?"); }
-static jobject call_obj(jmeth *m)
+/* Java method calls: arguments are decoded from the signature and handed to
+   the host, which implements the Java classes Godot and NDK apps call into
+   (file/dir access over the APK and app storage, device info...). */
+struct jcall {
+    const jmeth *m;
+    long nargs;
+    long args[16];
+    long rv;
+    long cap;
+    char ret[4096];
+};
+enum { JR_NULL = 0, JR_VALUE = 1, JR_STRING = 2, JR_EMPTY_ARRAY = 3, JR_STRING_ARRAY = 5 };
+static long jdispatch(const jmeth *m, va_list *ap, const long *jv, struct jcall *jc)
 {
-    if (!m) return 0;
-    hc(OP_JAVA_CALL, (long)m->cls, (long)m->name, (long)m->sig, 0);
-    const char *ret = strrchr(m->sig, ')');
-    if (!ret) return 0;
-    ret++;
-    if (!strcmp(ret, "Ljava/lang/String;")) {
-        if (strstr(m->name, "Dir") || strstr(m->name, "Path")) return new_obj(2, g_info.data_dir);
-        if (!strcmp(m->name, "getModel")) return new_obj(2, g_info.model);
-        if (!strcmp(m->name, "getLocale")) return new_obj(2, "en_US");
-        return new_obj(2, "");
+    jc->m = m;
+    jc->nargs = 0;
+    jc->rv = 0;
+    jc->cap = sizeof jc->ret;
+    jc->ret[0] = 0;
+    const char *s = m->sig;
+    if (*s == '(') s++;
+    while (*s && *s != ')' && jc->nargs < 16) {
+        int dims = 0;
+        while (*s == '[') { dims++; s++; }
+        char t = dims ? '[' : *s;
+        if (*s == 'L') { while (*s && *s != ';') s++; }
+        if (*s) s++;
+        long v = 0;
+        if (jv) {
+            long raw = jv[jc->nargs];
+            switch (t) {
+            case 'Z': v = (unsigned char)raw; break;
+            case 'B': v = (signed char)raw; break;
+            case 'C': v = (unsigned short)raw; break;
+            case 'S': v = (short)raw; break;
+            case 'I': v = (int)raw; break;
+            case 'F': { float f; memcpy(&f, &raw, 4); double d = f; memcpy(&v, &d, 8); break; }
+            default: v = raw;
+            }
+        } else {
+            switch (t) {
+            case 'Z': case 'B': case 'C': case 'S': case 'I': v = va_arg(*ap, int); break;
+            case 'J': v = va_arg(*ap, long); break;
+            case 'F': case 'D': { double d = va_arg(*ap, double); memcpy(&v, &d, 8); break; }
+            default: v = (long)va_arg(*ap, void *);
+            }
+        }
+        jc->args[jc->nargs++] = v;
     }
-    if (ret[0] == '[') {
-        jobj *a = (jobj *)new_obj(3, ret);
-        a->len = 0;
+    return hc(OP_JAVA_CALL, (long)jc, 0, 0, 0);
+}
+static jobject jret_obj(long k, struct jcall *jc)
+{
+    if (k == JR_STRING) return new_obj(2, jc->ret);
+    if (k == JR_EMPTY_ARRAY) { jobj *a = (jobj *)new_obj(3, "[Ljava/lang/Object;"); a->len = 0; return a; }
+    if (k == JR_STRING_ARRAY) {
+        int n = 0;
+        for (char *p = jc->ret; *p; p++) if (*p == '\n') n++;
+        jobj *a = (jobj *)new_obj(3, "[Ljava/lang/String;");
+        a->len = n; a->elem = 8;
+        a->data = calloc(n ? n : 1, 8);
+        char *p = jc->ret;
+        for (int i = 0; i < n; i++) {
+            char *e = strchr(p, '\n');
+            *e = 0;
+            ((jobject *)a->data)[i] = new_obj(2, p);
+            p = e + 1;
+        }
         return a;
     }
     return 0;
 }
-static jobject j_callobj(void *e, jobject o, jmeth *m, ...) { (void)e; (void)o; return call_obj(m); }
-static jobject j_callstaticobj(void *e, jobject c, jmeth *m, ...) { (void)e; (void)c; return call_obj(m); }
-static long j_callint(void *e, jobject o, jmeth *m, ...)
+static double jret_d(long k, struct jcall *jc) { double d = 0; if (k == JR_VALUE) memcpy(&d, &jc->rv, 8); return d; }
+#define JC_BODY_VA(CONV) struct jcall jc; long k = 0; va_list ap; va_start(ap, m); if (m) k = jdispatch(m, &ap, 0, &jc); va_end(ap); return CONV;
+#define JC_BODY_V(CONV) struct jcall jc; long k = 0; va_list c; va_copy(c, ap); if (m) k = jdispatch(m, &c, 0, &jc); va_end(c); return CONV;
+#define JC_BODY_A(CONV) struct jcall jc; long k = 0; if (m) k = jdispatch(m, 0, jv, &jc); return CONV;
+#define JCALLS(N, RT, CONV) \
+    static RT N(void *e, jobject o, const jmeth *m, ...) { (void)e; (void)o; JC_BODY_VA(CONV) } \
+    static RT N##V(void *e, jobject o, const jmeth *m, va_list ap) { (void)e; (void)o; JC_BODY_V(CONV) } \
+    static RT N##A(void *e, jobject o, const jmeth *m, const long *jv) { (void)e; (void)o; JC_BODY_A(CONV) } \
+    static RT N##Nn(void *e, jobject o, jobject c0, const jmeth *m, ...) { (void)e; (void)o; (void)c0; JC_BODY_VA(CONV) } \
+    static RT N##NV(void *e, jobject o, jobject c0, const jmeth *m, va_list ap) { (void)e; (void)o; (void)c0; JC_BODY_V(CONV) } \
+    static RT N##NA(void *e, jobject o, jobject c0, const jmeth *m, const long *jv) { (void)e; (void)o; (void)c0; JC_BODY_A(CONV) }
+JCALLS(jc_obj, jobject, jret_obj(k, &jc))
+JCALLS(jc_int, long, (k == JR_VALUE ? jc.rv : 0))
+JCALLS(jc_float, float, (float)jret_d(k, &jc))
+JCALLS(jc_double, double, jret_d(k, &jc))
+static jobject j_newdirectbuffer(void *e, void *addr, long cap)
 {
-    (void)e; (void)o;
-    if (m) hc(OP_JAVA_CALL, (long)m->cls, (long)m->name, (long)m->sig, 0);
-    if (m && !strcmp(m->name, "getScreenDPI")) return g_info.dpi;
-    return 0;
+    (void)e;
+    jobj *a = (jobj *)new_obj(3, "java/nio/ByteBuffer");
+    a->data = addr; a->len = (int)cap; a->elem = 1;
+    return a;
 }
+static long j_buffercap(void *e, jobject b) { (void)e; return b ? b->len : -1; }
 static jobject j_newstringutf(void *e, const char *s) { (void)e; return new_obj(2, s ? s : ""); }
 static const char *j_getstringutfchars(void *e, jobject s, char *iscopy)
 {
@@ -515,17 +582,28 @@ static void jni_init(void)
     jni_env_table[31] = (void *)j_getobjectclass;
     jni_env_table[32] = (void *)j_isinstance;
     jni_env_table[33] = (void *)j_getmethodid;
-    for (int k = 34; k < 64; k++) jni_env_table[k] = (void *)j_callint;
-    jni_env_table[34] = jni_env_table[35] = jni_env_table[36] = (void *)j_callobj;
-    for (int k = 55; k < 61; k++) jni_env_table[k] = (void *)j_zerof; /* float/double */
-    jni_env_table[55] = jni_env_table[56] = jni_env_table[57] = (void *)j_zerof;
-    jni_env_table[58] = jni_env_table[59] = jni_env_table[60] = (void *)j_zerod;
+    {
+        /* Call<Type>Method{,V,A}: 34..63, CallNonvirtual: 64..93, CallStatic: 114..143 */
+        void *va[10] = {jc_obj, jc_int, jc_int, jc_int, jc_int, jc_int, jc_int, jc_float, jc_double, jc_int};
+        void *v[10] = {jc_objV, jc_intV, jc_intV, jc_intV, jc_intV, jc_intV, jc_intV, jc_floatV, jc_doubleV, jc_intV};
+        void *A[10] = {jc_objA, jc_intA, jc_intA, jc_intA, jc_intA, jc_intA, jc_intA, jc_floatA, jc_doubleA, jc_intA};
+        void *n[10] = {jc_objNn, jc_intNn, jc_intNn, jc_intNn, jc_intNn, jc_intNn, jc_intNn, jc_floatNn, jc_doubleNn, jc_intNn};
+        void *nv[10] = {jc_objNV, jc_intNV, jc_intNV, jc_intNV, jc_intNV, jc_intNV, jc_intNV, jc_floatNV, jc_doubleNV, jc_intNV};
+        void *nA[10] = {jc_objNA, jc_intNA, jc_intNA, jc_intNA, jc_intNA, jc_intNA, jc_intNA, jc_floatNA, jc_doubleNA, jc_intNA};
+        for (int t = 0; t < 10; t++) {
+            jni_env_table[34 + 3 * t] = va[t];
+            jni_env_table[35 + 3 * t] = v[t];
+            jni_env_table[36 + 3 * t] = A[t];
+            jni_env_table[64 + 3 * t] = n[t];
+            jni_env_table[65 + 3 * t] = nv[t];
+            jni_env_table[66 + 3 * t] = nA[t];
+            jni_env_table[114 + 3 * t] = va[t];
+            jni_env_table[115 + 3 * t] = v[t];
+            jni_env_table[116 + 3 * t] = A[t];
+        }
+    }
     jni_env_table[94] = (void *)j_getmethodid;  /* GetFieldID */
     jni_env_table[113] = (void *)j_getmethodid; /* GetStaticMethodID */
-    for (int k = 114; k < 144; k++) jni_env_table[k] = (void *)j_callint;
-    jni_env_table[114] = jni_env_table[115] = jni_env_table[116] = (void *)j_callstaticobj;
-    jni_env_table[135] = jni_env_table[136] = jni_env_table[137] = (void *)j_zerof;
-    jni_env_table[138] = jni_env_table[139] = jni_env_table[140] = (void *)j_zerod;
     jni_env_table[144] = (void *)j_getmethodid; /* GetStaticFieldID */
     jni_env_table[167] = (void *)j_newstringutf;
     jni_env_table[168] = (void *)j_getstringlen;
@@ -547,7 +625,9 @@ static void jni_init(void)
     jni_env_table[219] = (void *)j_getjavavm;
     jni_env_table[222] = (void *)j_getarrayelements;
     jni_env_table[226] = (void *)j_same;
+    jni_env_table[229] = (void *)j_newdirectbuffer;
     jni_env_table[230] = (void *)j_directaddr;
+    jni_env_table[231] = (void *)j_buffercap;
     for (int k = 0; k < 8; k++) jni_vm_table[k] = (void *)j_zero;
     jni_vm_table[4] = (void *)vm_attach;
     jni_vm_table[6] = (void *)vm_getenv;
@@ -1048,10 +1128,11 @@ static int run_godot(void)
     hc(OP_MARK, (long)"godot:loop", 0, 0, 0);
     long frames = 0;
     while (!g_stop_requested && !hc(OP_SHOULD_STOP, 0, 0, 0, 0)) {
-        long quit = step(ENV, cls);
+        /* step() returns "swap buffers"; Godot quits by calling the Java
+           side's forceQuit, which makes OP_SHOULD_STOP return true. */
+        (void)step(ENV, cls);
         frames++;
         if (hc(OP_PRESENT, 0, 0, 0, 0)) break;
-        if (quit & 0xff) break;
     }
     hc(OP_EXIT_REASON, 3, frames, 0, 0);
     return 0;

@@ -1,4 +1,5 @@
 mod apk;
+mod blob;
 mod cpu;
 mod elf;
 mod hle;
@@ -7,6 +8,7 @@ mod mem;
 mod png;
 mod profile;
 mod session;
+mod ui;
 
 use serde_json::{json, Value};
 use session::{RunOptions, ScheduledInput, Session};
@@ -39,6 +41,9 @@ RUN OPTIONS:
   --lib FILE            extra .so to make available to dlopen (repeatable)
   --log                 print logcat to stderr while running
   --data-dir DIR        host folder that backs the app's writable storage
+  --ui [PORT]           show the phone live in a browser page on 127.0.0.1 (default
+                        port 8642), with touch/keys and live FPS, CPU and RAM. Runs in
+                        real time until Ctrl+C. Without --ui FerroDroid runs headless.
 ";
 
 fn die(msg: impl AsRef<str>) -> ! {
@@ -78,10 +83,12 @@ struct Cli {
     screenshot: Option<String>,
     report: Option<String>,
     rest: Vec<(String, String)>,
+    ui: Option<u16>,
+    seconds_given: bool,
 }
 
 fn parse_run_args(args: &[String]) -> Cli {
-    let mut c = Cli { target: None, opts: RunOptions::default(), profiles: vec![], screenshot: None, report: None, rest: vec![] };
+    let mut c = Cli { target: None, opts: RunOptions::default(), profiles: vec![], screenshot: None, report: None, rest: vec![], ui: None, seconds_given: false };
     let mut i = 0;
     let need = |i: usize| -> String { args.get(i + 1).cloned().unwrap_or_else(|| die(format!("{} needs a value", args[i]))) };
     while i < args.len() {
@@ -91,7 +98,19 @@ fn parse_run_args(args: &[String]) -> Cli {
             "--profile" => c.opts.profile = need(i),
             "--profiles" => c.profiles = need(i).split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             "--frames" => c.opts.frames = need(i).parse().unwrap_or_else(|_| die("--frames: not a number")),
-            "--seconds" => c.opts.max_device_s = need(i).parse().unwrap_or_else(|_| die("--seconds: not a number")),
+            "--seconds" => {
+                c.opts.max_device_s = need(i).parse().unwrap_or_else(|_| die("--seconds: not a number"));
+                c.seconds_given = true;
+            }
+            "--ui" => {
+                match args.get(i + 1).and_then(|v| v.parse::<u16>().ok()) {
+                    Some(p) => c.ui = Some(p),
+                    None => {
+                        c.ui = Some(8642);
+                        took = false;
+                    }
+                }
+            }
             "--host-timeout" => c.opts.max_host_s = need(i).parse().unwrap_or_else(|_| die("--host-timeout: not a number")),
             "--screenshot" => c.screenshot = Some(need(i)),
             "--report" => c.report = Some(need(i)),
@@ -143,7 +162,7 @@ fn parse_run_args(args: &[String]) -> Cli {
     c
 }
 
-fn run_one(target: &str, data: Vec<u8>, opts: RunOptions, screenshot: Option<String>) -> Value {
+fn run_one(target: &str, data: blob::Blob, opts: RunOptions, screenshot: Option<String>) -> Value {
     match Session::new(target, data, opts) {
         Err(e) => json!({"ok": false, "error": e}),
         Ok(mut s) => {
@@ -169,11 +188,22 @@ fn cmd_run(args: &[String]) {
         die(format!("unknown option {k}"));
     }
     let target = c.target.clone().unwrap_or_else(|| die("run: missing the APK/.so/ELF to run"));
-    let data = std::fs::read(&target).unwrap_or_else(|e| die(format!("{target}: {e}")));
+    let data = blob::Blob::open(&target).unwrap_or_else(|e| die(format!("{target}: {e}")));
+    if let Some(port) = c.ui {
+        let mut opts = c.opts.clone();
+        if !c.seconds_given {
+            opts.max_device_s = 0.0;
+        }
+        opts.max_host_s = f64::INFINITY;
+        let s = Session::new(&target, data, opts).unwrap_or_else(|e| die(e));
+        let out = ui::run(s, port);
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
+    }
     let out = if c.profiles.len() > 1 {
         let t0 = std::time::Instant::now();
         let cpu0 = session::host_cpu_seconds();
-        let shared = std::sync::Arc::new(data);
+        let shared = data;
         let handles: Vec<_> = c
             .profiles
             .iter()
@@ -189,7 +219,7 @@ fn cmd_run(args: &[String]) {
                 std::thread::Builder::new()
                     .name(format!("dev-{p}"))
                     .stack_size(64 << 20)
-                    .spawn(move || run_one(&target, (*data).clone(), opts, shot))
+                    .spawn(move || run_one(&target, data, opts, shot))
                     .expect("spawn")
             })
             .collect();
@@ -250,14 +280,14 @@ fn cmd_profiles(args: &[String]) {
 
 fn cmd_inspect(args: &[String]) {
     let target = args.first().unwrap_or_else(|| die("inspect: missing the APK"));
-    let data = std::fs::read(target).unwrap_or_else(|e| die(format!("{target}: {e}")));
+    let data = blob::Blob::open(target).unwrap_or_else(|e| die(format!("{target}: {e}")));
     let out = inspect(target, data);
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
 }
 
 /// Loads the app's libraries (running nothing but their relocation) and reports
 /// what FerroDroid can and can't provide.
-fn inspect(target: &str, data: Vec<u8>) -> Value {
+fn inspect(target: &str, data: blob::Blob) -> Value {
     let info = if data.starts_with(b"PK") {
         match apk::Apk::open(data.clone()) {
             Ok(a) => Some(a.info),

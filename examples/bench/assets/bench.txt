@@ -1,0 +1,4 @@
+rt_frames=8
+physics_frames=60
+bodies=20000
+substeps=8

@@ -7,6 +7,7 @@
 //! counted), and answers the runtime's host calls (`svc #0xF000`): app info,
 //! logcat, frame presentation, input, system properties, libdl, assets.
 
+pub mod java;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -84,6 +85,7 @@ pub struct Runtime {
     pub missing_bound: BTreeMap<String, String>,
     missing_stubs: HashMap<String, u64>,
     pub java_calls: BTreeMap<String, u64>,
+    pub java: java::JavaState,
     pub dlerror: Option<String>,
     pub frames: Vec<FrameRecord>,
     pub marks: Vec<(String, f64, u64)>,
@@ -213,6 +215,7 @@ impl Runtime {
             missing_bound: BTreeMap::new(),
             missing_stubs: HashMap::new(),
             java_calls: BTreeMap::new(),
+            java: java::JavaState::default(),
             dlerror: None,
             frames: Vec::new(),
             marks: Vec::new(),
@@ -640,8 +643,8 @@ fn host_op(m: &mut Machine, r: &mut Runtime, op: u64, a: [u64; 4]) -> Result<u64
                         }
                     }
                 }
-                // copying a frame to the display costs real time on a phone too
-                m.cur_thread().vtime += (w * h) as f64 * 0.25;
+                // composition is done by the system compositor/GPU on a phone,
+                // so it isn't charged to the app's threads
                 r.last_frame = Some((w, h, out));
             }
             r.new_frame = true;
@@ -756,9 +759,26 @@ fn host_op(m: &mut Machine, r: &mut Runtime, op: u64, a: [u64; 4]) -> Result<u64
             0
         }
         OP_JAVA_CALL => {
-            let key = format!("{}.{}{}", m.mem.cstr_lossy(a[0]), m.mem.cstr_lossy(a[1]), m.mem.cstr_lossy(a[2]));
-            *r.java_calls.entry(key).or_insert(0) += 1;
-            0
+            // a[0] = struct jcall { jmeth *m; long nargs; long args[16]; long rv; long cap; char ret[] }
+            // jmeth { const char *name; const char *sig; const char *cls }
+            let jc = a[0];
+            let meth = m.mem.r64(jc).unwrap_or(0);
+            let name = m.mem.cstr_lossy(m.mem.r64(meth).unwrap_or(0));
+            let sig = m.mem.cstr_lossy(m.mem.r64(meth + 8).unwrap_or(0));
+            let cls = m.mem.cstr_lossy(m.mem.r64(meth + 16).unwrap_or(0));
+            let nargs = (m.mem.r64(jc + 8).unwrap_or(0) as usize).min(16);
+            let args: Vec<u64> = (0..nargs).map(|k| m.mem.r64(jc + 16 + 8 * k as u64).unwrap_or(0)).collect();
+            *r.java_calls.entry(format!("{cls}.{name}{sig}")).or_insert(0) += 1;
+            let ret = java::call(m, r, &cls, &name, &sig, &args);
+            let _ = m.mem.w64(jc + 144, ret.value);
+            if !ret.text.is_empty() || ret.kind == java::JR_STRING || ret.kind == java::JR_STRING_ARRAY {
+                let cap = m.mem.r64(jc + 152).unwrap_or(0) as usize;
+                let mut b = ret.text.into_bytes();
+                b.truncate(cap.saturating_sub(1));
+                b.push(0);
+                let _ = m.mem.write_bytes(jc + 160, &b);
+            }
+            ret.kind
         }
         OP_EXIT_REASON => {
             r.exit_reason = Some((a[0] as i64, a[1] as i64));

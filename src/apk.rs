@@ -15,7 +15,7 @@ pub struct Entry {
 }
 
 pub struct Zip {
-    pub data: Vec<u8>,
+    pub data: crate::blob::Blob,
     pub entries: Vec<Entry>,
     pub index: BTreeMap<String, usize>,
 }
@@ -28,7 +28,7 @@ fn r32(d: &[u8], o: usize) -> u32 {
 }
 
 impl Zip {
-    pub fn open(data: Vec<u8>) -> Result<Zip, String> {
+    pub fn open(data: crate::blob::Blob) -> Result<Zip, String> {
         if data.len() < 22 {
             return Err("not a zip file (too small)".into());
         }
@@ -495,7 +495,7 @@ pub struct Apk {
 }
 
 impl Apk {
-    pub fn open(data: Vec<u8>) -> Result<Apk, String> {
+    pub fn open(data: crate::blob::Blob) -> Result<Apk, String> {
         let zip = Zip::open(data)?;
         let manifest = zip.read_name("AndroidManifest.xml").ok_or("APK has no AndroidManifest.xml")?;
         let els = parse_axml(&manifest)?;

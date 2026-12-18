@@ -1,6 +1,7 @@
 //! One emulated run: builds the machine for an APK (or a bare .so / static ELF),
 //! drives it, injects input, and collects metrics into a JSON report.
 
+use crate::blob::Blob;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -70,16 +71,16 @@ pub struct Session {
 }
 
 pub enum Target {
-    Apk(Vec<u8>),
+    Apk(Blob),
     SharedObject(String, Vec<u8>),
     StaticElf(Vec<u8>),
 }
 
-pub fn detect(path: &str, data: Vec<u8>) -> Result<Target, String> {
+pub fn detect(path: &str, data: Blob) -> Result<Target, String> {
     if data.starts_with(b"PK") {
         Ok(Target::Apk(data))
     } else if data.starts_with(b"\x7fELF") {
-        let elf = crate::elf::Elf::parse(data)?;
+        let elf = crate::elf::Elf::parse(data.to_vec())?;
         let has_interp = elf.phdrs.iter().any(|p| p.ty == 3);
         let is_so = elf.ty == crate::elf::ET_DYN && elf.phdrs.iter().any(|p| p.ty == 2) && (has_interp || elf.entry == 0 || path.ends_with(".so"));
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
@@ -129,8 +130,26 @@ pub fn host_rss_kib() -> (u64, u64) {
     (cur, peak)
 }
 
+/// Resident memory split into the emulator's own memory (anonymous) and
+/// pages of mapped files such as the APK, which the OS can drop at any time.
+pub fn host_rss_split_kib() -> (u64, u64) {
+    let (mut anon, mut file) = (0, 0);
+    #[cfg(target_os = "linux")]
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for l in s.lines() {
+            let v = || l.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+            if l.starts_with("RssAnon:") {
+                anon = v();
+            } else if l.starts_with("RssFile:") {
+                file = v();
+            }
+        }
+    }
+    (anon, file)
+}
+
 impl Session {
-    pub fn new(path: &str, data: Vec<u8>, opts: RunOptions) -> Result<Session, String> {
+    pub fn new(path: &str, data: Blob, opts: RunOptions) -> Result<Session, String> {
         let prof: Profile = profile::find(&opts.profile).ok_or_else(|| format!("unknown profile \"{}\" (see `ferrodroid profiles`)", opts.profile))?;
         let mut m = Machine::new(prof);
         m.echo_stdout = opts.echo_log;
@@ -177,8 +196,14 @@ impl Session {
                         3
                     }
                 };
-                let mut args = vec!["--main-pack".to_string(), "assets.sparsepck".to_string()];
-                args.clear();
+                // Godot exports keep their command line in assets/_cl_
+                // (int32 count, then int32 length + utf8 per argument).
+                let mut args = Vec::new();
+                if info.kind == AppKind::Godot {
+                    if let Some(cl) = apk.zip.read_name("assets/_cl_") {
+                        args = parse_godot_cl(&cl);
+                    }
+                }
                 args.extend(opts.args.iter().cloned());
                 let main_lib = if kind == 3 {
                     info.libs_arm64.first().cloned().unwrap_or_default()
@@ -280,6 +305,30 @@ impl Session {
         over
     }
 
+    pub fn stop_reason(&self) -> &str {
+        &self.stop_reason
+    }
+    pub fn stop_reason_opt(&self) -> Option<&str> {
+        if self.stop.is_some() {
+            Some(&self.stop_reason)
+        } else {
+            None
+        }
+    }
+    pub fn profile(&self) -> &Profile {
+        &self.m.profile
+    }
+    pub fn frames_presented(&self) -> usize {
+        hle::runtime(&self.m).map(|r| r.frames.len()).unwrap_or(0)
+    }
+    /// Device CPU time the app spent on its latest frame.
+    pub fn last_frame_cpu_ms(&self) -> Option<f64> {
+        hle::runtime(&self.m).and_then(|r| r.frames.last()).map(|f| f.work_ns / 1e6)
+    }
+    pub fn logcat_tail(&self, n: usize) -> Vec<String> {
+        hle::runtime(&self.m).map(|r| r.logcat.iter().rev().take(n).rev().cloned().collect()).unwrap_or_default()
+    }
+
     pub fn run_to_end(&mut self) {
         while !self.step(5_000_000) {}
     }
@@ -340,7 +389,24 @@ impl Session {
         let threads: Vec<Value> = m
             .threads
             .iter()
-            .map(|t| json!({"tid": t.tid, "cluster": m.profile.clusters[t.core.min(m.profile.clusters.len()-1)].name, "busy_ms": t.busy_ns / 1e6, "device_ms": t.vtime / 1e6, "state": format!("{:?}", t.state)}))
+            .map(|t| {
+                let mut j = json!({"tid": t.tid, "cluster": m.profile.clusters[t.core.min(m.profile.clusters.len()-1)].name, "busy_ms": t.busy_ns / 1e6, "device_ms": t.vtime / 1e6, "state": format!("{:?}", t.state)});
+                if std::env::var_os("FERRODROID_BACKTRACE").is_some() {
+                    let name = |a: u64| crate::hle::symbolize(m, a).unwrap_or_else(|| format!("{a:#x}"));
+                    let mut bt = vec![name(t.cpu.pc), name(t.cpu.x[30])];
+                    let mut fp = t.cpu.x[29];
+                    for _ in 0..24 {
+                        if fp == 0 || fp & 7 != 0 { break; }
+                        let (Ok(nfp), Ok(lr)) = (m.mem.r64(fp), m.mem.r64(fp + 8)) else { break };
+                        if lr == 0 { break; }
+                        bt.push(name(lr));
+                        if nfp <= fp { break; }
+                        fp = nfp;
+                    }
+                    j["backtrace"] = json!(bt);
+                }
+                j
+            })
             .collect();
         let mut out = json!({
             "ferrodroid": env!("CARGO_PKG_VERSION"),
@@ -365,6 +431,8 @@ impl Session {
                 "cpu_pct_of_one_core": if host_s > 0.0 { 100.0 * host_cpu / host_s } else { 0.0 },
                 "rss_mb": rss as f64 / 1024.0,
                 "peak_rss_mb": peak as f64 / 1024.0,
+                "rss_own_mb": host_rss_split_kib().0 as f64 / 1024.0,
+                "rss_mapped_files_mb": host_rss_split_kib().1 as f64 / 1024.0,
                 "guest_mips": m.total_insns as f64 / host_s.max(1e-9) / 1e6,
             },
             "profile_detail": m.profile.to_json(),
@@ -401,4 +469,20 @@ impl Session {
         }
         out
     }
+}
+
+/// Parses Godot's exported command line file (assets/_cl_).
+pub fn parse_godot_cl(d: &[u8]) -> Vec<String> {
+    let rd = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let mut out = Vec::new();
+    let Some(n) = rd(0) else { return out };
+    let mut o = 4;
+    for _ in 0..n.min(256) {
+        let Some(len) = rd(o) else { break };
+        o += 4;
+        let Some(b) = d.get(o..o + len) else { break };
+        out.push(String::from_utf8_lossy(b).into_owned());
+        o += len;
+    }
+    out
 }
